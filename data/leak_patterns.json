@@ -1,0 +1,113 @@
+{
+  "version": 1,
+  "description": "HarmonyOS 内存泄漏/常驻内存静态扫描规则。kind=pair 表示同一文件内出现 register 却没有 cleanup 时报告；kind=occurrence 表示出现即提示人工复核。规则是启发式，不构成泄漏结论。",
+  "rules": [
+    {
+      "id": "arkts-timer",
+      "title": "定时器/延时器可能未清理",
+      "severity": "high",
+      "kind": "pair",
+      "extensions": ["ets", "ts", "js"],
+      "register": "\\b(?:setInterval|setTimeout)\\s*\\(",
+      "cleanup": "\\b(?:clearInterval|clearTimeout)\\s*\\(",
+      "advice": "在 aboutToDisappear / 页面销毁或任务结束时 clearInterval / clearTimeout；回调里不要捕获大对象、PixelMap 或 AbilityContext。"
+    },
+    {
+      "id": "arkts-emitter",
+      "title": "emitter 事件监听可能未注销",
+      "severity": "high",
+      "kind": "pair",
+      "extensions": ["ets", "ts", "js"],
+      "register": "\\bemitter\\.on\\s*\\(",
+      "cleanup": "\\bemitter\\.off\\s*\\(",
+      "advice": "emitter.on 必须配对 emitter.off（或 offAll）；只 off 当前回调无法移除匿名闭包，需保存回调引用。"
+    },
+    {
+      "id": "arkts-event-listener",
+      "title": "addEventListener 可能未移除",
+      "severity": "medium",
+      "kind": "pair",
+      "extensions": ["ets", "ts", "js"],
+      "register": "\\.addEventListener\\s*\\(",
+      "cleanup": "\\.removeEventListener\\s*\\(",
+      "advice": "注册的回调必须保存引用并在页面销毁/组件卸载时 removeEventListener。"
+    },
+    {
+      "id": "arkts-image-release",
+      "title": "PixelMap/ImageSource 创建后未见 release",
+      "severity": "medium",
+      "kind": "pair",
+      "extensions": ["ets", "ts", "js"],
+      "register": "\\b(?:createImageSource|createIncrementalSource|createPixelMap|createPixelMapFromParcel)\\s*\\(|\\bnew\\s+PixelMap\\s*\\(",
+      "cleanup": "\\.release\\s*\\(",
+      "advice": "图片解码得到的 ImageSource / PixelMap 用完调用 release()；列表场景改用缩略图/指定 desiredSize，避免常驻大像素缓存。file:// 直接加载的 Image 组件不受此规则约束。"
+    },
+    {
+      "id": "arkts-worker",
+      "title": "Worker 可能未终止",
+      "severity": "high",
+      "kind": "pair",
+      "extensions": ["ets", "ts", "js"],
+      "register": "\\bnew\\s+(?:worker\\.ThreadWorker|Worker)\\s*\\(",
+      "cleanup": "\\.terminate\\s*\\(",
+      "advice": "页面/任务结束后调用 worker.terminate() 回收线程与线程堆；长期任务用 TaskPool 并控制任务生命周期。"
+    },
+    {
+      "id": "arkts-foreach",
+      "title": "长列表使用了 ForEach（未虚拟化）",
+      "severity": "medium",
+      "kind": "pair",
+      "extensions": ["ets"],
+      "register": "\\bForEach\\s*\\(",
+      "cleanup": "\\bLazyForEach\\s*\\(",
+      "advice": "长列表改用 LazyForEach + @Reusable 组件复用 + 合理 cachedCount，降低节点/对象常驻内存。短列表可忽略。"
+    },
+    {
+      "id": "arkts-global-cache",
+      "title": "globalThis 全局挂载（易持有页面/Context）",
+      "severity": "medium",
+      "kind": "occurrence",
+      "extensions": ["ets", "ts", "js"],
+      "register": "\\bglobalThis\\.\\w+\\s*=",
+      "advice": "全局缓存要设上限与淘汰策略；不要长期持有 UIAbilityContext、页面组件实例、大 PixelMap、WebviewController。优先用轻量模块状态或页面级缓存。"
+    },
+    {
+      "id": "arkts-appstorage",
+      "title": "AppStorage 全局状态写入",
+      "severity": "low",
+      "kind": "occurrence",
+      "extensions": ["ets", "ts"],
+      "register": "\\bAppStorage\\.(?:setOrCreate|set)\\s*\\(",
+      "advice": "AppStorage / PersistentStorage 只放轻量状态；大列表、图片、整页数据会常驻整个进程生命周期，不使用时 delete。"
+    },
+    {
+      "id": "arkts-webview-controller",
+      "title": "WebviewController 引用（注意销毁与缓存）",
+      "severity": "medium",
+      "kind": "occurrence",
+      "extensions": ["ets", "ts"],
+      "register": "\\bnew\\s+webview\\.WebviewController\\s*\\(|\\bWebviewController\\s*\\(",
+      "advice": "不要全局持有 WebviewController；页面销毁时释放引用，按需 clearCache/clearHistory，避免多个 Web 实例常驻。"
+    },
+    {
+      "id": "native-napi-reference",
+      "title": "NAPI reference 可能未释放",
+      "severity": "high",
+      "kind": "pair",
+      "extensions": ["cpp", "cc", "cxx", "c", "h", "hpp"],
+      "register": "\\bnapi_create_reference\\s*\\(",
+      "cleanup": "\\bnapi_delete_reference\\s*\\(",
+      "advice": "napi_create_reference / napi_wrap 的每个引用都要在对象销毁或模块卸载时 napi_delete_reference；保存引用计数并在 dispose 回调里释放。"
+    },
+    {
+      "id": "native-tsfn",
+      "title": "thread-safe function 可能未释放",
+      "severity": "high",
+      "kind": "pair",
+      "extensions": ["cpp", "cc", "cxx", "c", "h", "hpp"],
+      "register": "\\bnapi_create_threadsafe_function\\s*\\(|\\bnapi_threadsafe_function\\s*\\(",
+      "cleanup": "\\bnapi_release_threadsafe_function\\s*\\(|\\bnapi_threadsafe_function_release\\s*\\(",
+      "advice": "napi_create_threadsafe_function 配 napi_release_threadsafe_function；工作线程退出前先 release，避免线程与回调常驻。"
+    }
+  ]
+}
