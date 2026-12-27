@@ -17,6 +17,7 @@
 import argparse
 import os
 import re
+import shlex
 import shutil
 import sys
 
@@ -25,13 +26,16 @@ from collect_mem import Hdc, resolve_serial, resolve_pid
 
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
-    skill_dir = os.path.dirname(here)
     ap = argparse.ArgumentParser(description="鸿蒙内存分析环境预检")
     ap.add_argument("--bundle", "-b", help="应用包名")
     ap.add_argument("--pid", "-p", type=int, help="目标进程 PID")
     ap.add_argument("--serial", "-s", help="hdc 设备序列号")
     ap.add_argument("--hdc", help="hdc 路径")
     args = ap.parse_args()
+    if args.bundle is not None and not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.:-]*', args.bundle):
+        ap.error('包名无效')
+    if args.pid is not None and args.pid < 1:
+        ap.error('PID 必须是正整数')
     if not (args.bundle or args.pid):
         ap.error("至少提供 --bundle 或 --pid")
 
@@ -43,7 +47,7 @@ def main():
     out(f"[OK] python {sys.version.split()[0]}；脚本目录 {here}")
 
     hdc_path = args.hdc or shutil.which("hdc")
-    if not hdc_path:
+    if not hdc_path or not shutil.which(hdc_path):
         out("[FAIL] 未找到 hdc。")
         out("状态: NO_HDC — 只能走离线/静态流程。")
         out("下一步（找一台已装 hdc 的机器，或把已有原始数据拷过来）：")
@@ -73,7 +77,21 @@ def main():
     pid = args.pid
     candidates = [pid] if pid else []
     bundle = args.bundle
-    bundle_for_debug = bundle
+    if pid:
+        rc, table, _ = hdc.shell('ps -ef')
+        found = False
+        pid_col = 1
+        for line in table.splitlines():
+            fields = line.split()
+            if 'PID' in fields:
+                pid_col = fields.index('PID')
+            elif len(fields) > pid_col and fields[pid_col] == str(pid):
+                found = True
+                break
+        if rc or not found:
+            out('状态: NO_PID — 未能在进程列表确认指定 PID，请检查设备、权限及进程。')
+            print('\n'.join(lines))
+            return 2
     if not pid:
         try:
             pid, candidates, pid_note = resolve_pid(hdc, bundle)
@@ -119,16 +137,14 @@ def main():
     else:
         out("状态: READY_PARTIAL — 只能保证 hidumper --mem 分类；映射级/堆快照可能失败，失败时如实写“不可用”。")
     out("下一步（复制执行；S 是脚本目录）：")
-    out(f"  S={here}")
-    if debug_type == "debug":
-        out(f"  python3 $S/collect_mem.py --pid {pid} --out /tmp/mem-before {'--jsheap' if bundle else ''}".rstrip())
-        out(f"  python3 $S/leak_watch.py --pid {pid} --samples 10 --interval 5 --out /tmp/leakwatch")
-    else:
-        out(f"  python3 $S/collect_mem.py --pid {pid} --out /tmp/mem-before")
+    out(f"  S={shlex.quote(here)}")
+    target = shlex.join(['--serial', serial, '--hdc', hdc_path] + (['--bundle', bundle] if bundle else []))
+    out(f'  python3 "$S/collect_mem.py" {target} --pid {pid} --out /tmp/mem-before')
+    out(f'  python3 "$S/leak_watch.py" {target} --pid {pid} --samples 10 --interval 5 --out /tmp/leakwatch')
     out("  # 采集完成后生成常驻优化清单：")
-    out("  python3 $S/resident_advisor.py /tmp/mem-before/mem.json --out /tmp/resident-plan.md")
+    out('  python3 "$S/resident_advisor.py" /tmp/mem-before/mem.json --out /tmp/resident-plan.md')
     for c in candidates[1:]:
-        out(f"  # 其他进程 PID {c}: python3 $S/collect_mem.py --pid {c} --out /tmp/mem-{c}")
+        out(f'  # 其他进程 PID {c}: python3 "$S/collect_mem.py" {target} --pid {c} --out /tmp/mem-{c}')
     out("")
     out("按 RUNBOOK.md 第 2 节读报告并交付；严禁编造未采集到的数字。")
     for l in lines:

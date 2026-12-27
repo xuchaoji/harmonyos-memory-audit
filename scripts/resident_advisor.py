@@ -19,20 +19,14 @@
 """
 import argparse
 import json
+import math
 import sys
 from datetime import datetime
 
-
-def fmt_kb(v):
-    try:
-        v = float(v or 0)
-    except Exception:
-        return "-"
-    if abs(v) >= 1024 * 1024:
-        return f"{v / 1024 / 1024:,.1f} GB"
-    if abs(v) >= 1024:
-        return f"{v / 1024:,.1f} MB"
-    return f"{v:,.0f} kB"
+if __package__:
+    from .diff_mem import cat_map, fmt_kb, load, metric_source
+else:
+    from diff_mem import cat_map, fmt_kb, load, metric_source
 
 
 def pct(v, total):
@@ -44,24 +38,15 @@ def md_escape(s):
 
 
 def load_mem(path):
-    with open(path, encoding="utf-8") as f:
-        d = json.load(f)
-    if "summary" not in d:
-        raise RuntimeError(f"{path} 不是 collect_mem.py 产出的 mem.json")
+    d = load(path)
+    if not d['summary']['total_pss_kb']:
+        raise ValueError(f'{path} 缺少有效正值 PSS，不能评估预算和占比')
     return d
 
 
 def category_map(d):
     """优先用 hidumper --mem 主行分类；没有则从 smaps_groups 聚合。"""
-    m = {}
-    rows = d.get("hidumper_categories") or []
-    for r in rows:
-        if r.get("is_sub"):
-            continue
-        label = r.get("label", "")
-        if not label:
-            continue
-        m[label] = m.get(label, 0.0) + float(r.get("pss") or 0)
+    m = cat_map(d)
     if not m:
         for g in d.get("smaps_groups") or []:
             k = g.get("category", "")
@@ -120,11 +105,14 @@ def build_opportunities(d, cats, total_pss, peak_cats=None, top_n=10):
     delta = {}
     ev_bump = {}
     if peak_cats:
-        for k in set(cats) | set(peak_cats):
-            delta[k] = peak_cats.get(k, 0.0) - cats.get(k, 0.0)
-        for k, dv in delta.items():
-            if total_pss:
-                ev_bump[k] = max(0.0, 100.0 * dv / total_pss)
+        for k in sorted(cats.keys() & peak_cats.keys()):
+            delta[k] = peak_cats[k] - cats[k]
+        # 机会 ID 与 hidumper 分类名称不同，按同一组分类计算净增量。
+        for key, labels in {'arkts': ('ark ts heap',), 'native': ('native heap',),
+                            'gfx': ('GL', 'Graph', 'GPU'), 'stack': ('stack',),
+                            'dma': ('DMA', 'Dma', 'Ashmem', 'ashmem', 'shmem'),
+                            'anon': ('AnonPage other',)}.items():
+            ev_bump[key] = pct(max(0, sum(delta.get(k, 0) for k in labels)), total_pss)
     ev_share = {
         "arkts": pct(arkts, total_pss), "native": pct(native, total_pss),
         "gfx": pct(gfx, total_pss), "dma": pct(dma + ashmem, total_pss),
@@ -272,16 +260,18 @@ def own_library(name, d):
     return ("/data/storage/" in n or "/data/app/" in n or "/data/bundle/" in n)
 
 
-def render(d, opps, info, peak_d, peak_cats, top, budget_mb):
+def render(d, opps, info, peak_d, peak_cats, top, budget_mb, warnings=()):
     meta = d.get("meta") or {}
     summ = d.get("summary") or {}
-    total = float(summ.get("total_pss_kb") or 0)
+    total = summ['total_pss_kb']
     title = meta.get("bundle") or f"PID {meta.get('pid')}"
     L = []
     L.append(f"# 常驻内存优化建议：{title}")
     L.append("")
     L.append(f"- 基线：采样 {meta.get('created_at', '未知')}，PID {meta.get('pid', '?')}，设备 {meta.get('serial', '未知')}")
-    L.append(f"- 数据来源：{summ.get('source', '未知')}；基线 PSS {fmt_kb(total)}")
+    L.append(f"- PSS 来源：{metric_source(summ, 'total_pss_kb') or '未知'}；基线 PSS {fmt_kb(total)}")
+    for warning in warnings:
+        L.append(f'- 注意：{warning}')
     if budget_mb:
         budget_kb = budget_mb * 1024
         diff = total - budget_kb
@@ -329,22 +319,22 @@ def render(d, opps, info, peak_d, peak_cats, top, budget_mb):
     if peak_d:
         pmeta = peak_d.get("meta") or {}
         psum = peak_d.get("summary") or {}
-        ptotal = float(psum.get("total_pss_kb") or 0)
+        ptotal = psum['total_pss_kb']
         L.append("## 3. 峰值场景对比")
         L.append("")
         L.append(f"- 峰值快照：{pmeta.get('created_at', '未知')}，PSS {fmt_kb(ptotal)}；较基线 {fmt_kb(ptotal - total)}（{pct(ptotal - total, total):+.1f}%）")
         L.append("")
-        if peak_cats:
+        if info['delta']:
             L.append("| 类别 | 基线 | 峰值 | 增量 |")
             L.append("|---|---:|---:|---:|")
-            for k in sorted(set(cats) | set(peak_cats), key=lambda x: peak_cats.get(x, 0) - cats.get(x, 0), reverse=True)[:12]:
-                b, p = cats.get(k, 0.0), peak_cats.get(k, 0.0)
+            for k in sorted(info['delta'], key=info['delta'].get, reverse=True)[:12]:
+                b, p = cats[k], peak_cats[k]
                 L.append(f"| {md_escape(k)} | {fmt_kb(b)} | {fmt_kb(p)} | {fmt_kb(p - b)} |")
         L.append("")
         L.append("> 峰值增量可能是一次性缓存/按需加载；若同场景反复操作后仍持续上升，按 SKILL.md 流程 B 判泄漏。")
         L.append("")
 
-    L.append("## 4. 优化机会（按当前占比排序）")
+    L.append("## 4. 优化机会（按当前占比及可比峰值增量排序）")
     L.append("")
     if not opps:
         L.append("未生成优化项（数据不足）。")
@@ -386,19 +376,44 @@ def main():
     ap.add_argument("--out", "-o", help="Markdown 输出文件")
     ap.add_argument("--json", dest="json_out", help="JSON 输出文件")
     args = ap.parse_args()
+    if args.budget_mb is not None and (not math.isfinite(args.budget_mb) or args.budget_mb <= 0):
+        ap.error('--budget-mb 必须为正有限数')
 
     try:
         d = load_mem(args.mem_json)
         peak_d = load_mem(args.peak) if args.peak else None
+        if peak_d:
+            for k in ('bundle', 'serial'):
+                x, y = [(snap.get('meta') or {}).get(k) for snap in (d, peak_d)]
+                if x and y and x != y:
+                    raise ValueError(f'基线和峰值 {k} 不同，不能比较')
+            src, dst = [metric_source(snap['summary'], 'total_pss_kb') for snap in (d, peak_d)]
+            if not src or src != dst:
+                raise ValueError(f'基线和峰值 PSS 来源不同或未知（{src} → {dst}），不能比较')
     except Exception as e:
         print(f"[错误] {e}", file=sys.stderr)
         return 2
 
     cats = category_map(d)
-    total = float((d.get("summary") or {}).get("total_pss_kb") or 0)
+    total = d['summary']['total_pss_kb']
+    warnings = []
+    for label, snap in (('基线', d), ('峰值', peak_d)):
+        if snap and snap['summary'].get('capture_status') == 'PARTIAL':
+            warnings.append(f'{label}采集不完整（PARTIAL），仅分析可用数据')
+        if snap and 'metric_sources' not in snap['summary']:
+            warnings.append(f'{label}为旧版快照，指标来源需人工核实')
     peak_cats = category_map(peak_d) if peak_d else None
+    if peak_d:
+        def category_source(snap):
+            return 'hidumper --mem' if cat_map(snap) else snap['summary'].get('source')
+        source = category_source(d)
+        if not source or source != category_source(peak_d) or not (cats and peak_cats):
+            warnings.append('分类缺失或来源不同，跳过分类增量')
+            peak_cats = None
+        elif cats.keys() != peak_cats.keys():
+            warnings.append('分类不完整，仅比较共同分类')
     opps, info = build_opportunities(d, cats, total, peak_cats, args.top)
-    md = render(d, opps, info, peak_d, peak_cats, args.top, args.budget_mb)
+    md = render(d, opps, info, peak_d, peak_cats, args.top, args.budget_mb, warnings)
     print(md)
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
@@ -407,7 +422,8 @@ def main():
         with open(args.json_out, "w", encoding="utf-8") as f:
             json.dump({"input": args.mem_json, "peak": args.peak,
                        "budget_mb": args.budget_mb, "total_pss_kb": total,
-                       "opportunities": opps, "category_kb": cats}, f,
+                       "opportunities": opps, "category_kb": cats, "warnings": warnings,
+                       "peak_category_delta_kb": info['delta']}, f,
                       ensure_ascii=False, indent=2)
     return 0
 

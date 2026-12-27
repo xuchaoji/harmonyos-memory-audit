@@ -3,11 +3,13 @@
 """静态扫描鸿蒙工程中常见的内存泄漏/常驻内存高风险写法。
 
 规则来自 data/leak_patterns.json：
-  - kind=pair：同一文件内出现 register 模式却没有 cleanup 模式 → 报告（行号）
+  - kind=pair：按作用域、资源句柄或事件与回调寻找清理语句
   - kind=occurrence：出现即列出，提示人工复核
 这是启发式检查，用于找排查入口，不替代运行时验证。
 """
 import argparse
+from bisect import bisect_right
+from collections import Counter
 import json
 import os
 import re
@@ -43,25 +45,148 @@ def walk_files(roots, exts):
                     yield os.path.join(dirpath, fn)
 
 
-def line_of(text, pos):
-    return text.count("\n", 0, pos) + 1
+_TOKEN = re.compile(r'''//[^\n]*|/\*[\s\S]*?(?:\*/|\Z)|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`''')
+_NAME = r'[\w$]+(?:(?:\??\.|->|::)[\w$]+)*'
+_RECEIVER = re.compile(r'(' + _NAME + r')\??\s*$')
+_ASSIGN = re.compile(r'(' + _NAME + r')(?:\s*:\s*[\w.<>\[\]| ]+)?\s*=\s*(?:await\s+)?(?:[\w$.]+\??\.)?$')
+
+
+def mask_source(text):
+    # 保持字符偏移和换行；事件名保留索引，避免把不同字符串配在一起。
+    strings = {}
+
+    def blank(match):
+        value = match[0]
+        masked = re.sub(r'[^\n]', ' ', value)
+        if not value.startswith('/'):
+            strings[match.start()] = value[1:-1]
+            return '§' + masked[1:]
+        return masked
+
+    return _TOKEN.sub(blank, text), strings
+
+
+def scopes(code):
+    # 字段可跨生命周期方法清理；局部变量保守限定在同一块。
+    positions, owners, blocks = [-1], [-1], [-1]
+    stack = []
+    for match in re.finditer(r'[{}]', code):
+        pos = match.start()
+        if match[0] == '{':
+            header = code[max(0, pos - 256):pos]
+            owner = pos if re.search(r'\b(?:class|struct)\s+\w+[^;{}]*$', header) else owners[-1]
+            stack.append((pos, owner))
+        elif stack:
+            stack.pop()
+        positions.append(pos)
+        owners.append(stack[-1][1] if stack else -1)
+        blocks.append(stack[-1][0] if stack else -1)
+    return positions, owners, blocks
+
+
+def arguments(code, start, strings):
+    # start 指向左括号之后；忽略闭包、对象字面量、嵌套调用中的逗号。
+    depth, result = 0, []
+    for token in re.finditer(r'[(){}\[\],]', code[start:start + 16384]):
+        char = token[0]
+        if char in '({[':
+            depth += 1
+        elif char in ')}]' and depth:
+            depth -= 1
+        elif not depth and char in ',)':
+            result.append(token.start())
+            if char == ')':
+                break
+    else:
+        return []
+    args, prev = [], 0
+    for end in result:
+        raw = code[start + prev:start + end]
+        value = raw.strip()
+        if value == '§':
+            value = '§' + strings.get(start + prev + raw.index('§'), '')
+        args.append(value.replace('?.', '.'))
+        prev = end + 1
+    return args
+
+
+def pair_key(rule, match, registering, code, strings, scope):
+    mode = rule.get('pair_by')
+    positions, owners, blocks = scope
+    index = bisect_right(positions, match.start()) - 1
+    prefix = code[max(0, match.start() - 256):match.start()]
+    needs_args = mode in ('listener', 'emitter', 'native') or (mode == 'timer' and not registering)
+    args = arguments(code, match.end(), strings) if needs_args else []
+    receiver = _RECEIVER.search(prefix)
+    target = receiver[1].replace('?.', '.') if receiver else ''
+    if 'receiver' in match.groupdict():
+        target = match['receiver']
+    detail = ()
+    if mode in ('timer', 'resource'):
+        if registering:
+            assignment = _ASSIGN.search(prefix)
+            target = assignment[1] if assignment else ''
+        elif mode == 'timer':
+            target = args[0] if args else ''
+        if mode == 'timer':
+            detail = ('Interval' if 'Interval' in match[0] else 'Timeout',)
+    elif mode in ('listener', 'emitter'):
+        if len(args) < 2 or not re.fullmatch(_NAME, args[1]):
+            return None
+        event = args[0]
+        if mode == 'emitter':
+            target = 'emitter'
+            event = re.sub(r'\.eventId$', '', event)
+        detail = (event, args[1])
+    elif mode == 'native':
+        arg_index = -1 if registering else rule.get('cleanup_arg', 1)
+        target = args[arg_index].lstrip('& ').strip() if len(args) > arg_index and args else ''
+    elif not mode:  # 兼容外部旧规则，至少限定在同一个类中。
+        return owners[index], ()
+    if not target or not re.fullmatch(_NAME, target):
+        return None
+    # this 字段及长期发布者的实例回调允许在同类其他方法中释放。
+    is_field = target.startswith(('this.', 'this->'))
+    if mode in ('listener', 'emitter') and detail[1].startswith('this.'):
+        is_field = True
+    return owners[index], target, detail, () if is_field else blocks[index]
+
+
+def unpaired(rule, regs, code, strings, scope):
+    if not rule['_clean']:
+        return regs
+    cleanups = Counter(pair_key(rule, m, False, code, strings, scope)
+                       for m in rule['_clean'].finditer(code))
+    remaining = []
+    for match in regs:
+        key = pair_key(rule, match, True, code, strings, scope)
+        if key is not None and cleanups[key]:
+            cleanups[key] -= 1
+        else:
+            remaining.append(match)
+    return remaining
 
 
 def scan_file(path, text, rules):
     ext = os.path.splitext(path)[1].lower().lstrip(".")
     findings = []
+    code, strings = mask_source(text)
+    scope = None
+    newlines = [i for i, ch in enumerate(code) if ch == '\n']
     for r in rules:
         if ext not in r.get("extensions", []):
             continue
-        regs = list(r["_reg"].finditer(text))
+        regs = list(r["_reg"].finditer(code))
         if not regs:
             continue
         if r["kind"] == "pair":
-            if r["_clean"] and r["_clean"].search(text):
+            if scope is None:
+                scope = scopes(code)
+            regs = unpaired(r, regs, code, strings, scope)
+            if not regs:
                 continue
-            hits = [{"line": line_of(text, m.start()), "text": m.group(0).strip()} for m in regs[:5]]
-        else:
-            hits = [{"line": line_of(text, m.start()), "text": m.group(0).strip()} for m in regs[:5]]
+        hits = [{"line": bisect_right(newlines, m.start()) + 1,
+                 "text": ' '.join(m[0].split())} for m in regs[:5]]
         findings.append({
             "rule": r["id"], "title": r["title"], "severity": r["severity"],
             "advice": r["advice"], "count": len(regs), "hits": hits,
@@ -122,6 +247,7 @@ def main():
     L.append(f"- 扫描文件：{len(files)} 个（跳过 {skipped} 个）")
     L.append(f"- 命中规则：{len(by_rule)} 类，命中文件/规则组合：{len(findings)} 条")
     L.append("- 规则是**静态启发式**，只用于定位排查入口；是否真泄漏必须运行时验证（堆快照/趋势/ASan）。")
+    L.append("- 按类/块、资源句柄或事件与回调配对；不追踪别名、跨文件、模板插值和实际控制流。条件清理、事件批量注销等请人工复核。")
     L.append("")
     if not findings:
         L.append("未命中规则。")

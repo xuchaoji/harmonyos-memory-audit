@@ -16,6 +16,8 @@ S=~/.dsh/skills/harmonyos-memory-audit/scripts
 
 ## 1. 预检（30 秒）
 
+统一入口：`python3 $S/audit.py --mode full --bundle <包名> --out <新目录>` 自动运行预检、快照和常驻建议；多进程改为 `--mode multi`。趋势、GC、堆导出需独立选择，不在默认流程自动执行。详见 README。
+
 ```bash
 python3 $S/preflight.py --bundle <包名>
 ```
@@ -28,6 +30,8 @@ python3 $S/preflight.py --bundle <包名>
 | `NO_PID` | 应用进程不在 | 让应用启动并停在目标页面，再重跑预检 |
 
 ## 2. 完整占用报告（必做）
+
+检查 `mem.json` 中的 `summary.capture_status`：`FAILED` 或命令失败时停止对比，`PARTIAL` 时只分析可用项。缺失值 `null` 不代表 0。趋势分析至少需要 4 次有效采样；中断时 `analysis.status=INVALID_SEQUENCE`，重新采集，不沿用中断结论。
 
 ```bash
 python3 $S/collect_mem.py --bundle <包名> --out /tmp/mem-before
@@ -110,7 +114,7 @@ python3 $S/leak_watch.py --bundle <包名> --samples 10 --interval 5 \
 python3 $S/scan_patterns.py <工程目录> --min-severity medium --out /tmp/scan.md
 ```
 
-- 先处理 `[HIGH]`，打开对应文件确认（同文件配对只是启发式，清理可能在子函数/基类里）。
+- 先处理 `[HIGH]`，打开对应文件确认（句柄、事件和作用域配对只是启发式，清理可能在子函数/基类里）。
 - 常见修法（照着改）：
 
 ```ts
@@ -155,7 +159,7 @@ python3 $S/analyze_heap.py before.heapsnapshot after.heapsnapshot --top 30 --out
 
 - 快照文件可能不带扩展名；只要内容是 JSON 就按 `.heapsnapshot` 命名，`analyze_heap.py` 不挑扩展名。
 - `.rawheap`：`rawheap_translator in.rawheap out.heapsnapshot` 后再分析（工具在 SDK `toolchains/` 或设备 `/bin/rawheap_translator`）。
-- `analyze_heap.py` 只统计**自身大小**；引用链/保留大小用 DevEco Profiler 导入快照查看（本机有 `devecocli` 可用 `devecocli profiler mem-analyzer jsleak <snapshot> --format json`）。
+- `analyze_heap.py` 只统计**自身大小**，大型快照可加 `--low-memory`；引用链/保留大小用 `python3 $S/heap_graph.py <快照> --target-id <对象ID>` 或 DevEco Profiler。
 - 拿不到（非 debug 包/命令失败）：报告里写“未取得堆快照”，不要猜对象名。
 
 ## 6. 修复后复测（闭环）

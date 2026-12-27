@@ -27,6 +27,10 @@ examples/                  合成样例报告（只演示格式）
 
 ## 0.5 照做模式（弱模型 / 人先看这里）
 
+优先用 `python3 scripts/audit.py --mode full --bundle <包名> --out <新目录>`，在线自动预检。`quick` 只采核心指标，`multi` 汇总可见主子进程，`leak` 监测趋势，`gc` **仅在明确需要干预进程时**请求一次 GC 并做前后对比。离线模式 `offline/resident/compare/static/heap/graph` 示例见 README。按 `audit.json` 逐步核验，`--pdf` 可选，先检查报告隐私。不要把执行成功等同于审计通过。
+
+先检查命令退出码。`summary.capture_status=FAILED` 不得对比；`PARTIAL` 仅报告可用项；`null` 不是零。通过 `summary.metric_sources` 确认每个指标口径。`analysis.status=INVALID_SEQUENCE` 或 `INSUFFICIENT_DATA` 时不作趋势判断；`SUSPECTED_GROWTH` 只代表疑似增长，不证明泄漏。
+
 本 skill 同时覆盖两类目标：**① 常驻内存优化**（稳定态/峰值占用高）和 **② 内存泄漏**（重复操作后只增不减）。
 不要只做泄漏，也不要把两者混为一谈。不要一上来自由发挥，按顺序做，每一步都有脚本替你判断：
 
@@ -158,7 +162,7 @@ python3 $S/leak_watch.py --bundle <包名> --samples 10 --interval 5 \
 ```
 
 - 采样期间操作应用反复执行**同一场景**（用 DSH 手机联动工具或请用户配合）；结束后看 `report.md`。
-- 判定（工具内置启发式）：变化 ≥ `--threshold-kb`（默认 2048 kB）且 ≥60% 相邻样本不下降才标“疑似”。宁可少报，不要误报。
+- 剔除 `--warmup` 后至少 4 次采样。先看 `phase` 是否为预热、平台或可回落，再结合增长阈值、相邻样本单调度和斜率判断持续增长。仅 `GROWING` 是增长候选。
 - **必须先确认序列有效**：进程 PID 变化/重启、采样失败 → 工具会截断并标注，该次不能用于泄漏判断。
 - 分类指向：
   - `ark ts heap` 涨 → 流程 C 的堆快照对比；
@@ -197,7 +201,7 @@ python3 $S/analyze_heap.py before.heapsnapshot after.heapsnapshot --top 30 --out
 # 或 python3 analyze_heap.py before.rawheap（需 PATH/环境变量里有 rawheap_translator）
 ```
 
-- `analyze_heap.py` 给出的是**自身大小(self size)** 聚合，不是 retained size。要引用链/保留大小：DevEco Profiler 导入 heapsnapshot → 对比 + Dominator Tree / Retainers；若本机有 DevEco CLI，可用 `devecocli profiler mem-analyzer jsleak <snapshot> --format json`（输入支持 `.heapsnapshot`/`.rawheap`）。
+- `analyze_heap.py --low-memory` 可用临时磁盘统计自身大小。引用链与保留大小另用 `python3 scripts/heap_graph.py <快照> --target-id <对象ID>`，仅标准 JSON，全量加载，排除弱边，最短路径并不代表唯一持有者；结合 DevEco Profiler 复核。
 - rawheap 转换：工具在 SDK 的 `toolchains/rawheap_translator` 或设备 `/bin/rawheap_translator`，用法 `rawheap_translator [rawheap_file] [heapsnapshot_file]`；设备上输出建议写 `/data/local/tmp/`。
 - 判读：对比时先看 `object` 构造器（页面组件、Context、闭包）、`string`、`array`、`closure` 的增长；结合源码找“谁持有”。增长但操作后可回落的是 GC 未跑/临时峰值；反复触发 GC + 多轮循环仍增长才是泄漏。
 - OOM 现场：ArkTS OOM 会自动生成 rawheap，位于 `/data/log/reliability/resource_leak/memory_leak/` 或 faultlog 相关目录，按设备实际查找；用 `rawheap_translator` 转 heapsnapshot。
@@ -208,7 +212,7 @@ python3 $S/analyze_heap.py before.heapsnapshot after.heapsnapshot --top 30 --out
 python3 $S/scan_patterns.py <工程目录> --min-severity medium --out scan.md --json scan.json
 ```
 
-命中项按严重度给出文件/行号与修复建议。重点规则：定时器、emitter、addEventListener、图片 release、Worker terminate、ForEach、globalThis、AppStorage、WebviewController、napi_create_reference、threadsafe function。**同文件配对只是启发式**（清理可能在被调用的子函数/基类里），需打开代码确认；反过来“有 cleanup 语句”也不代表执行路径 100% 正确。
+命中项按严重度给出文件、行号与建议。订阅、定时器、媒体、NAPI 等按类、块、句柄或事件回调尝试配对；别名、跨文件清理、模板插值与实际执行路径仍需人工复核。
 
 ### 5.3 Native / 图形 / DMA
 

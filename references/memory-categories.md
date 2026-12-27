@@ -71,7 +71,7 @@ Size Rss Pss Shared Clean Shared Dirty Private Clean Private Dirty Swap SwapPss 
 - ArkTS 堆快照是标准 heapsnapshot 格式（V8 兼容），元信息在 `snapshot.meta`：
   - `node_fields`：`type, name, id, self_size, edge_count, trace_node_id, detachedness`
   - `self_size` 是**对象自身大小**，不含其引用对象。
-  - `retained size`（保留大小，对象不可达后能释放的总大小）与引用链（Retainers）需要 DevEco Profiler / `devecocli profiler mem-analyzer jsleak` 等工具计算。
+  - `heap_graph.py` 按强引用支配树计算 retained size（该节点支配的可达对象自身大小之和），不是进程 PSS 预计下降量；可用 DevEco Profiler 复核。
 - `analyze_heap.py` 的聚合：
   - `type` 用 `node_types[0]` 映射（如 `object`、`string`、`array`、`closure`）；
   - `name` 取 `strings[name]`；`string` 类型固定聚合为 `<string>`；

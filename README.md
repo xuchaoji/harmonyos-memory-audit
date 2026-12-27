@@ -3,21 +3,61 @@
 > HarmonyOS / OpenHarmony 应用内存分析、常驻内存优化与内存泄漏修复 skill。
 > 目标：把“哪些东西占了多少内存”拆到可执行的粒度，并完成定位、修复、回归闭环。
 
-版本：1.2（2026-12-26）
-适用：DSH 以及任何能读取 `SKILL.md` 的 agent；脚本是独立 Python 3 标准库实现。
+版本：1.2（开发中）
+适用：DSH 以及任何能读取 `SKILL.md` 的 agent；核心分析仅需 Python 标准库，PDF 为可选功能。
 
 ---
 
 ## 1. 安装
 
-技能已放在 DSH 技能目录：
+安装后可在 DSH 技能目录检查：
 
 ```bash
 ls ~/.dsh/skills/harmonyos-memory-audit
 ```
 
 其他环境：把整个目录放进对应框架的 skills 目录即可（`SKILL.md` 与 `scripts/`、`data/`、`references/` 保持同级）。
-本目录是纯文本和 Python 脚本，无外部依赖，无安装步骤。
+请保留完整目录，不要只复制单个脚本。使用仓库工作副本时，在仓库根目录执行下方命令。
+
+### 统一审计入口
+
+```bash
+S=./scripts
+# 在线：先预检。full 做单进程采集、常驻建议以及可选的源码扫描，不触发 GC。
+python3 $S/audit.py --mode full --bundle com.example.app --source ./entry --out ./audit-full
+python3 $S/audit.py --mode quick --bundle com.example.app --out ./audit-quick
+python3 $S/audit.py --mode multi --bundle com.example.app --out ./audit-multi
+python3 $S/audit.py --mode leak --bundle com.example.app --samples 15 --warmup 3 --interval 5 --scenario '重复开关页面' --out ./audit-leak
+# 显式请求一次 GC，会改变目标进程状态；不要用于自然峰值采样。
+python3 $S/audit.py --mode gc --bundle com.example.app --out ./audit-gc
+
+# 离线：不访问 HDC。每条命令使用新目录；省略 --out 自动生成。
+python3 $S/audit.py --mode offline --offline ./raw-saved --out ./audit-offline
+python3 $S/audit.py --mode resident --before base/mem.json --after peak/mem.json
+python3 $S/audit.py --mode compare --before base/mem.json --after fixed/mem.json
+python3 $S/audit.py --mode static --source ./entry
+python3 $S/audit.py --mode heap --before before.heapsnapshot --after after.heapsnapshot --low-memory
+python3 $S/audit.py --mode graph --before after.heapsnapshot --target-id 123
+```
+
+输出 `audit.json`（步骤、退出码、相对路径、执行状态）、合并 `report.md`、分步数据和日志。`COMPLETE` 是所选步骤执行完毕，**不等于没有泄漏**；`PARTIAL` 需读各步骤限制；失败返回 2。`full --offline DIR` 可结合 `--source DIR` 联合分析。`quick` 在线跳过映射明细和扩展查询，通常为 PARTIAL。多设备时显式传 `--serial`。
+
+- **多进程**：`collect_mem.py --bundle ... --all-processes` 同样可用。按可见包名和 `包名:子进程` 匹配；独立名称的服务可能遗漏。逐个采样并非同一时刻。看 `multi.json` 中每项覆盖 PID；缺失或异源只给小计，不相加 RSS 或图形缓冲。单进程数据在 `pid-*/mem.json`。
+- **趋势**：`--warmup` 从总次数中剔除，之后至少留 4 次。`analysis.total.phase` 和 `analysis.metrics[分类].phase` 分别表示预热、平台、回落、持续增长等；查看实际时间斜率、回落率与原始序列。直接用 `leak_watch.py` 可调 `--plateau-kb`、`--min-slope-kb-s`、`--recovery-ratio`。GC 对比仅证明请求未报错，不能保证回收完成。
+- **堆统计**：`--low-memory` 用 SQLite、临时文件和额外时间换取更小内存。确保 `TMPDIR` 是空间充足的私有目录。单字符串或快照头限制 16 Mi 字符。统计模式不分析边的引用语义。
+- **引用图**：`heap_graph.py` 要求标准 JSON，rawheap 先转换。默认第一节点为根，或使用 `snapshot.root_index` 数组偏移。排除弱边和不可达节点，通过支配树计算 retained size，目标按对象 ID 返回最短强引用路径；ID 不是数组下标。路径省略字符串表内容，需对照原始快照。图分析需全量内存，不支持 `--low-memory`，不能将父子节点保留大小相加。
+- **静态扫描**：16 条规则，根据类、块、句柄、事件和回调尝试配对，过滤注释及字符串。别名、模板插值、跨文件清理和条件执行需人工核验。
+
+### 可选 PDF
+
+在装有 Pango、中文字体（例如 Noto Sans CJK SC）的独立 Python 3.12+ 环境中运行：
+
+```bash
+python -m pip install 'weasyprint>=67' 'markdown-it-py>=4'
+python scripts/render_pdf.py audit-full/report.md --out audit-full/report.pdf
+```
+
+也可在统一入口加 `--pdf`。转换禁用原始 HTML、活动链接和外部资源，不自动脱敏。报告、日志、源码片段和快照均应留在私有目录，分享前人工检查。
 
 ## 2. 目录
 
@@ -25,6 +65,7 @@ ls ~/.dsh/skills/harmonyos-memory-audit
 SKILL.md                        流程与硬规矩（agent 入口）
 README.md                       本文件
 scripts/collect_mem.py          采集 + 解析 hidumper/smaps → 完整占用报告
+scripts/heap_capture.py         只拉取本次新增且大小稳定的快照（由 collect_mem 调用）
 scripts/analyze_heap.py         ArkTS 堆快照按对象类型统计 + 前后对比
 scripts/leak_watch.py           hidumper 周期采样，判定单调增长/疑似泄漏
 scripts/scan_patterns.py        源码静态扫描（高风险内存写法）
@@ -40,11 +81,19 @@ examples/                       合成样例报告（只演示格式）
 
 脚本会生成一份完整报告（`report.md`）。如果需要独立的原始命令输出，仍会保存。
 
+### 采集状态与离线测试
+
+先检查退出码，再读 `mem.json` 的 `summary.capture_status`。`COMPLETE` 表示有官方分类和映射，且请求的堆快照未报告失败，不保证所有可选扩展可用；`PARTIAL` 仅使用已取得的数据；`FAILED` 表示没有有效 PSS，退出码 2，禁止作为基线。原 `summary.status` 仍保存进程状态。
+
+总量逐项优先使用 rollup、映射、官方分类，来源见 `metric_sources`。`hidumper_pss_kb` 和 `mapped_pss_kb` 分列，不可相加；缺失值为 `null`。趋势中断退出码 2，保留已采样数据但不下结论。导出堆快照需可读取设备 `ls -ln` 清单，JSON 仅做首尾检查，完整解析另用 `analyze_heap.py`。
+
+仓库根目录运行 `python3 -B -m unittest discover -s tests -v`，使用合成数据与模拟 HDC，不需要设备。
+
 ## 3. 依赖
 
 | 依赖 | 必需 | 用途 |
 |---|---|---|
-| Python 3.9+ | 是 | 全部脚本（仅标准库） |
+| Python 3.9+ | 是 | 核心脚本（低内存模式需 sqlite3；PDF 依赖见上文） |
 | hdc | 采集时必需 | 连接鸿蒙设备/模拟器；也可用离线目录模式绕开 |
 | 调试证书签名的应用 | 部分功能 | `--mem-smaps`、`--mem-jsheap`（堆快照）要求 `appProvisionType = debug` |
 | rawheap_translator | 可选 | 解析 `.rawheap`（SDK toolchains 或设备 `/bin/rawheap_translator`） |
@@ -119,13 +168,13 @@ python3 $S/scan_patterns.py ./entry/src/main --min-severity medium --out scan.md
 | 官方分类 | ArkTS 堆 / native 堆 / 图形 / DMA 各多少 | `hidumper --mem` |
 | 映射/库/匿名区 | 哪个 `.so`、哪个 `[anon:*]`/`[heap]`、哪个 `/dev/ashmem/*` 占了多少 | `hidumper --mem-smaps` / `/proc/<pid>/smaps` |
 | ArkTS 对象类型 | 哪个构造器/字符串/闭包占多少、前后谁涨了 | `hidumper --mem-jsheap` + `analyze_heap.py` |
-| 引用链/保留大小 | 谁持有这个泄漏对象 | DevEco Profiler / `devecocli profiler mem-analyzer jsleak` |
+| 引用链/保留大小 | 谁持有这个对象 | `heap_graph.py` 或 DevEco Profiler |
 
 ## 6. 限制与注意
 
 - `hidumper --mem-smaps`、`--mem-jsheap` 只适用于调试证书签名的应用；普通发布包只能拿到 `hidumper --mem` 分类（以及可读的 `/proc/pid/smaps`，若有权限）。
 - 不同 API/设备版本上，`--show-ashmem/--show-dmabuf/--show-gpumem/--show-arktsheap` 的支持程度不同；采集脚本会逐个尝试并把失败记录在 `notes.json`。
-- `analyze_heap.py` 计算的是对象**自身大小（self size）** 聚合，不含 retained size；引用链需使用 DevEco Profiler 等工具。
+- `analyze_heap.py` 只统计对象自身大小，引用链与保留大小由 `heap_graph.py` 分析。
 - 脚本是辅助工具，泄漏与修复结论必须按 SKILL.md 的证据规则，经场景复测验证。
 - 堆快照可能包含用户数据字符串，请勿上传到公共网络。
 

@@ -3,7 +3,7 @@
 """分析 ArkTS 堆快照（.heapsnapshot / .rawheap）。
 
 用法：
-  analyze_heap.py snapshot.heapsnapshot
+  analyze_heap.py snapshot.heapsnapshot [--low-memory]
   analyze_heap.py before.heapsnapshot after.heapsnapshot      # 自动对比增长
   analyze_heap.py snapshot.rawheap                             # 需 rawheap_translator
   analyze_heap.py --diff before.heapsnapshot after.heapsnapshot -o diff.md --json diff.json
@@ -21,7 +21,9 @@
   - 采样前先触发 GC（hidumper --mem-jsheap <pid> --gc），避免把未回收垃圾当泄漏。
 """
 import argparse
+from contextlib import nullcontext
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -63,14 +65,16 @@ def translate_rawheap(rawheap, translator=None, out=None):
     return out
 
 
-def load_snapshot(path, rawheap_translator=None):
+def load_snapshot(path, rawheap_translator=None, *, db=None, side=0):
     if path.endswith(".rawheap"):
         path = translate_rawheap(path, rawheap_translator)
     if not os.path.isfile(path):
         raise RuntimeError(f"文件不存在：{path}")
+    if db is not None:
+        return stream_module().load(db, path, side, BIG_SPECIAL_TYPES)
     size = os.path.getsize(path)
     if size > 400 * 1024 * 1024:
-        print(f"[警告] 快照 {size / 1024 / 1024:.0f} MB，加载可能占用大量内存。", file=sys.stderr)
+        print(f"[警告] 快照 {size / 1024 / 1024:.0f} MB，建议使用 --low-memory。", file=sys.stderr)
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             data = json.load(f)
@@ -135,9 +139,6 @@ def load_snapshot(path, rawheap_translator=None):
 
 
 def render_single(snap, top, min_kb):
-    per_type = {}
-    for r in snap["rows"]:
-        per_type[r["type"]] = per_type.get(r["type"], 0) + r["self_size"]
     total = snap["total_self_bytes"] or 1
     L = []
     L.append("# ArkTS 堆快照对象占用")
@@ -160,7 +161,7 @@ def render_single(snap, top, min_kb):
     L.append("| # | 类型 | 构造器 / 名称 | 数量 | 自身大小 | 占比 |")
     L.append("|---:|---|---|---:|---:|---:|")
     shown = 0
-    for i, r in enumerate(snap["rows"], 1):
+    for i, r in enumerate(snap["rows"][:top], 1):
         if r["self_size"] / 1024 < min_kb and shown >= top:
             break
         if shown >= top:
@@ -177,9 +178,7 @@ def render_single(snap, top, min_kb):
     return "\n".join(L)
 
 
-def render_diff(base, new, top, min_delta_kb):
-    if base["file"] == new["file"]:
-        raise RuntimeError("diff 需要两个不同的快照文件")
+def memory_changes(base, new, min_delta_kb):
     a = {(r["type"], r["name"]): r for r in base["rows"]}
     b = {(r["type"], r["name"]): r for r in new["rows"]}
     keys = set(a) | set(b)
@@ -199,8 +198,18 @@ def render_diff(base, new, top, min_delta_kb):
             "size_after": rb["self_size"] if rb else 0,
             "size_delta": da,
         })
-    grow = sorted([d for d in diff if d["size_delta"] > 0], key=lambda x: x["size_delta"], reverse=True)
-    shrink = sorted([d for d in diff if d["size_delta"] < 0], key=lambda x: x["size_delta"])
+    grow = sorted((d for d in diff if d['size_delta'] > 0), key=lambda d: (-d['size_delta'], d['type'], d['name']))
+    shrink = sorted((d for d in diff if d['size_delta'] < 0), key=lambda d: (d['size_delta'], d['type'], d['name']))
+    return grow, shrink
+
+
+def render_diff(base, new, top, min_delta_kb, db=None):
+    if base["file"] == new["file"]:
+        raise RuntimeError("diff 需要两个不同的快照文件")
+    if db is None:
+        grow, shrink = memory_changes(base, new, min_delta_kb)
+    else:
+        grow, shrink = stream_module().changes(db, min_delta_kb)
 
     total_delta = new["total_self_bytes"] - base["total_self_bytes"]
     L = []
@@ -241,6 +250,46 @@ def render_diff(base, new, top, min_delta_kb):
     return "\n".join(L), {"growth": grow, "shrink": shrink, "total_delta": total_delta}
 
 
+def stream_module():
+    # sqlite3 is not required for the original in-memory mode.
+    if __package__:
+        from . import heap_stream
+    else:
+        import heap_stream
+    return heap_stream
+
+
+def run(args, db):
+    base = load_snapshot(args.snapshots[0], args.rawheap_translator, db=db)
+    if len(args.snapshots) == 2:
+        new = load_snapshot(args.snapshots[1], args.rawheap_translator, db=db, side=1)
+        md, payload = render_diff(base, new, args.top, args.min_delta_kb, db)
+        for key, snap in [('base', base), ('new', new)]:
+            payload[key] = {k: snap[k] for k in ('file', 'node_count', 'total_self_bytes')}
+        mode = 'diff'
+    else:
+        md, payload, mode = render_single(base, args.top, args.min_kb), base, 'single'
+
+    def dump(data, out):
+        if db is not None:
+            stream_module().dump(data, out)
+        else:
+            json.dump(data, out, ensure_ascii=False, indent=2)
+            out.write('\n')
+
+    if args.format == 'json':
+        dump(payload, sys.stdout)
+    else:
+        print(md)
+    if args.out:
+        with open(args.out, 'w', encoding='utf-8') as out:
+            out.write(md)
+    if args.json_out:
+        with open(args.json_out, 'w', encoding='utf-8') as out:
+            dump({'mode': mode, **payload}, out)
+    return 0
+
+
 def main():
     ap = argparse.ArgumentParser(description="分析 ArkTS 堆快照（.heapsnapshot / .rawheap）")
     ap.add_argument("snapshots", nargs="+", help="一个快照=单次分析；两个快照=前后对比")
@@ -249,45 +298,23 @@ def main():
     ap.add_argument("--min-kb", type=float, default=16, help="单次分析：小于该大小的分组不提前截断（默认 16 kB）")
     ap.add_argument("--min-delta-kb", type=float, default=1, help="对比模式：忽略小于该变化的分组（默认 1 kB）")
     ap.add_argument("--rawheap-translator", help="rawheap_translator 路径")
+    ap.add_argument('--low-memory', action='store_true', help='流式解析并使用临时磁盘和 SQLite 聚合（TMPDIR 需留足空间）')
     ap.add_argument("--format", choices=["md", "json"], default="md", help="stdout 输出格式（默认 md）")
     ap.add_argument("--out", "-o", help="把 Markdown 写到文件")
     ap.add_argument("--json", dest="json_out", help="把结构化结果写到文件")
     args = ap.parse_args()
 
+    if len(args.snapshots) > 2 or (args.diff and len(args.snapshots) != 2):
+        ap.error('需要 1 个（单次分析）或 2 个（对比）快照文件，--diff 必须传两个文件')
+    if args.top <= 0 or any(not math.isfinite(v) or v < 0 for v in (args.min_kb, args.min_delta_kb)):
+        ap.error('--top 必须为正整数，大小阈值必须为非负有限数')
     try:
-        if len(args.snapshots) == 2 or (args.diff and len(args.snapshots) == 2):
-            base = load_snapshot(args.snapshots[0], args.rawheap_translator)
-            new = load_snapshot(args.snapshots[1], args.rawheap_translator)
-            md, payload = render_diff(base, new, args.top, args.min_delta_kb)
-            payload.update({"base": {"file": base["file"], "node_count": base["node_count"],
-                                     "total_self_bytes": base["total_self_bytes"]},
-                            "new": {"file": new["file"], "node_count": new["node_count"],
-                                    "total_self_bytes": new["total_self_bytes"]}})
-            mode = "diff"
-        elif len(args.snapshots) == 1:
-            snap = load_snapshot(args.snapshots[0], args.rawheap_translator)
-            md = render_single(snap, args.top, args.min_kb)
-            payload = snap
-            mode = "single"
-        else:
-            ap.error("需要 1 个（单次分析）或 2 个（对比）快照文件")
-            return 2
+        with (stream_module().workspace() if args.low_memory else nullcontext()) as db:
+            return run(args, db)
     except Exception as e:
         print(f"[错误] {e}", file=sys.stderr)
         return 2
 
-    if args.format == "json":
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-    else:
-        print(md)
-    if args.out:
-        with open(args.out, "w", encoding="utf-8") as f:
-            f.write(md)
-    if args.json_out:
-        with open(args.json_out, "w", encoding="utf-8") as f:
-            json.dump({"mode": mode, **payload} if isinstance(payload, dict) else payload,
-                      f, ensure_ascii=False, indent=2)
-    return 0
 
 
 if __name__ == "__main__":

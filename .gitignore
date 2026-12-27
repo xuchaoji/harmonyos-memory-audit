@@ -5,3 +5,7 @@ leakwatch-*/
 raw/
 *.heapsnapshot
 *.rawheap
+audit-*/
+**/jsheap-*
+**/mem.json
+**/smaps_groups.csv

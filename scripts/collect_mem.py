@@ -28,7 +28,6 @@ import re
 import shutil
 import subprocess
 import sys
-import time
 from datetime import datetime
 
 NUM = r'-?\d+(?:\.\d+)?'
@@ -122,6 +121,8 @@ def parse_hidumper_mem(text):
             continue
         vals = [float(v) for v in nums]
         clean_label = label.rstrip(":").strip()
+        if clean_label.casefold() in {"total", "totals", "summary", "合计", "总计"} or vals[0] < 0:
+            continue
         short = clean_label.split(":")[-1].strip()
         row = {
             "label": clean_label,
@@ -197,7 +198,7 @@ def parse_hidumper_smaps(text):
         if not category:
             continue
         # 过滤表头残渣
-        if category in ("kB", "(kB)"):
+        if category.rstrip(":").lower() in ("kb", "(kb)", "total", "totals", "合计", "总计") or vals[2] < 0:
             continue
         key = (category, name)
         g = groups.setdefault(key, {
@@ -281,7 +282,7 @@ def parse_proc_smaps(text):
 
     def flush():
         nonlocal cur
-        if cur is None:
+        if cur is None or "pss" not in cur:
             return
         category, name = classify_mapping(cur["path"])
         key = (category, name)
@@ -291,10 +292,14 @@ def parse_proc_smaps(text):
             "shared_dirty": 0.0, "private_clean": 0.0, "private_dirty": 0.0,
             "swap": 0.0, "swap_pss": 0.0, "anonymous": 0.0,
         })
+        for key in ("rss", "private_clean", "private_dirty", "swap_pss"):
+            if key not in cur:
+                g[key] = None
         g["count"] += 1
         for k in ("size", "rss", "pss", "shared_clean", "shared_dirty",
                   "private_clean", "private_dirty", "swap", "swap_pss", "anonymous"):
-            g[k] += kb_val(cur.get(k, 0))
+            if g[k] is not None:
+                g[k] += kb_val(cur.get(k, 0))
         cur = None
 
     for raw in text.splitlines():
@@ -317,7 +322,8 @@ def parse_proc_smaps(text):
     flush()
     out = []
     for g in groups.values():
-        g["uss"] = g["private_clean"] + g["private_dirty"]
+        priv = (g["private_clean"], g["private_dirty"])
+        g["uss"] = sum(priv) if None not in priv else None
         out.append(g)
     out.sort(key=lambda x: x["pss"], reverse=True)
     return out
@@ -404,22 +410,39 @@ def resolve_serial(hdc, requested):
     return targets[0]
 
 
+def parse_processes(text, bundle):
+    """精确匹配 ps -ef 中的主进程和 bundle:子进程，主进程优先。"""
+    pid_col, cmd_col = 1, -1
+    main, children = {}, {}
+    for line in text.splitlines():
+        toks = line.split()
+        if "PID" in toks and not any(t.isdecimal() for t in toks):
+            pid_col = toks.index("PID")
+            cmd_col = next((toks.index(k) for k in ("CMD", "COMMAND", "ARGS", "NAME") if k in toks), -1)
+            continue
+        if len(toks) <= max(pid_col, cmd_col) or not toks[pid_col].isdecimal():
+            continue
+        pid, name = int(toks[pid_col]), toks[cmd_col]
+        if pid and name == bundle:
+            main[pid] = name
+        elif pid and name.startswith(bundle + ":") and len(name) > len(bundle) + 1:
+            children[pid] = name
+    return {**main, **children}
+
+
+def pidof(hdc, bundle):
+    rc, out, _ = hdc.shell(["pidof", bundle])
+    if rc == 0 and out.split() and all(x.isdecimal() for x in out.split()):
+        return [int(x) for x in out.split() if int(x) > 0]
+    return []
+
+
 def resolve_pid(hdc, bundle):
     """返回 (pid, 候选列表, 备注)。优先 pidof，其次 ps -ef。"""
-    candidates = []
-    rc, out, err = hdc.shell(["pidof", bundle])
-    if rc == 0:
-        candidates = [int(x) for x in re.findall(r'\b(\d+)\b', out)]
+    candidates = pidof(hdc, bundle)
     if not candidates:
         rc, out, err = hdc.shell("ps -ef")
-        for line in out.splitlines():
-            if bundle not in line:
-                continue
-            toks = line.split()
-            for t in toks:
-                if t.isdigit() and t not in ("0", "1"):
-                    candidates.append(int(t))
-                    break
+        candidates = list(parse_processes(out, bundle)) if rc == 0 else []
     # 去重保序
     seen = set()
     uniq = []
@@ -435,7 +458,7 @@ def resolve_pid(hdc, bundle):
     note = ""
     if len(uniq) > 1:
         note = (f"包名 {bundle} 对应多个进程 {uniq}，本次分析 PID {uniq[0]}；"
-                "多进程应用请对每个进程分别运行（--pid）。")
+                "多进程应用可使用 --all-processes 汇总。")
     return uniq[0], uniq, note
 
 
@@ -469,6 +492,7 @@ def collect(args, outdir):
         "hdc": hdc_path,
         "jsheap": bool(args.jsheap),
         "jsheap_raw": bool(args.jsheap_raw),
+        "quick": bool(getattr(args, 'quick', False)),
     }
     notes = {"pid": pid_note}
 
@@ -485,10 +509,7 @@ def collect(args, outdir):
     # 调试状态
     if bundle:
         save("bm_dump.txt", ["bm", "dump", "-n", bundle])
-        bm = ""
-        p = os.path.join(rawdir, "bm_dump.txt")
-        if os.path.exists(p):
-            bm = open(p, encoding="utf-8", errors="replace").read()
+        bm = read_text(os.path.join(rawdir, "bm_dump.txt"))
         m = re.search(r'"appProvisionType"\s*:\s*"([^"]+)"', bm)
         meta["appProvisionType"] = m.group(1) if m else None
         if m and m.group(1) != "debug":
@@ -497,52 +518,31 @@ def collect(args, outdir):
         elif not m:
             notes["debug_hint"] = "未能从 bm dump 读取 appProvisionType（可能无权限或输出变化）。"
 
-    save("ps.txt", "ps -ef")
+    if not meta['quick']:
+        save("ps.txt", "ps -ef")
     save("proc_status.txt", f"cat /proc/{pid}/status")
     save("proc_smaps_rollup.txt", f"cat /proc/{pid}/smaps_rollup")
     save("hidumper_mem.txt", ["hidumper", "--mem", str(pid)], required=True)
-    save("hidumper_mem_ashmem.txt", ["hidumper", "--mem", str(pid), "--show-ashmem"])
-    save("hidumper_mem_dmabuf.txt", ["hidumper", "--mem", str(pid), "--show-dmabuf"])
-    save("hidumper_mem_gpumem.txt", ["hidumper", "--mem", str(pid), "--show-gpumem"])
-    save("hidumper_mem_arktsheap.txt", ["hidumper", "--mem", str(pid), "--show-arktsheap"])
-    save("hidumper_smaps.txt", ["hidumper", "--mem-smaps", str(pid)])
-    save("hidumper_smaps_v.txt", ["hidumper", "--mem-smaps", str(pid), "-v"])
-    save("proc_smaps.txt", f"cat /proc/{pid}/smaps")
+    if not meta['quick']:
+        for kind in ('ashmem', 'dmabuf', 'gpumem', 'arktsheap'):
+            save(f"hidumper_mem_{kind}.txt", ["hidumper", "--mem", str(pid), f"--show-{kind}"])
+        save("hidumper_smaps.txt", ["hidumper", "--mem-smaps", str(pid)])
+        save("hidumper_smaps_v.txt", ["hidumper", "--mem-smaps", str(pid), "-v"])
+        save("proc_smaps.txt", f"cat /proc/{pid}/smaps")
 
-    # 线程数 / fd 数（失败不致命）
-    rc, out, _ = hdc.shell(f"ls /proc/{pid}/task | wc -l")
-    meta["threads"] = out.strip() if rc == 0 else None
-    rc, out, _ = hdc.shell(f"ls /proc/{pid}/fd | wc -l")
-    meta["fds"] = out.strip() if rc == 0 else None
+        # 线程数 / fd 数（失败不致命）
+        rc, out, _ = hdc.shell(f"ls /proc/{pid}/task | wc -l")
+        meta["threads"] = out.strip() if rc == 0 else None
+        rc, out, _ = hdc.shell(f"ls /proc/{pid}/fd | wc -l")
+        meta["fds"] = out.strip() if rc == 0 else None
 
     # 可选：导出 ArkTS 堆快照
     if args.jsheap:
-        js_cmd = ["hidumper", "--mem-jsheap", str(pid)]
-        if args.jsheap_raw:
-            js_cmd.append("--raw")
-        rc, out, err = hdc.shell(js_cmd, timeout=max(args.timeout, 120))
-        notes["jsheap_collect"] = {"rc": rc, "out": out.strip()[:500], "stderr": err.strip()[:500]}
-        time.sleep(2)
-        rc, out, err = hdc.shell("ls -t /data/log/faultlog/temp")
-        files = []
-        for line in out.splitlines():
-            name = line.strip()
-            if name.startswith(f"jsheap-{pid}-"):
-                files.append(name)
-        pulled = []
-        for name in files[:6]:
-            remote = "/data/log/faultlog/temp/" + name
-            local = os.path.join(rawdir, name)
-            rc2, out2, err2 = hdc.run(["file", "recv", remote, local], timeout=args.timeout)
-            if rc2 == 0 and os.path.exists(local) and os.path.getsize(local) > 0:
-                pulled.append(name)
-            else:
-                notes.setdefault("jsheap_pull_errors", []).append(
-                    {"file": name, "rc": rc2, "stderr": (err2 or out2).strip()[:300]})
-        meta["jsheap_files"] = pulled
-        if not pulled:
-            notes["jsheap_hint"] = ("未取到 jsheap 文件：确认应用是调试证书签名、"
-                                    "hidumper --mem-jsheap 的 rc/stderr，以及 /data/log/faultlog/temp 可读。")
+        if __package__:
+            from .heap_capture import capture_heap
+        else:
+            from heap_capture import capture_heap
+        capture_heap(hdc, pid, rawdir, args, meta, notes)
 
     # 保存元信息
     with open(os.path.join(rawdir, "meta.json"), "w", encoding="utf-8") as f:
@@ -572,12 +572,12 @@ def find_file(dirs, name):
 
 
 def load_offline(d, outdir):
-    dirs = [d, outdir]
+    dirs = [d]  # 输出目录可能残留上轮数据，不能作为输入
     meta = {}
     p = find_file(dirs, "meta.json")
     if p:
         try:
-            meta = json.load(open(p, encoding="utf-8"))
+            meta = json.loads(read_text(p))
         except Exception:
             meta = {}
     meta.setdefault("created_at", datetime.fromtimestamp(
@@ -588,7 +588,7 @@ def load_offline(d, outdir):
     p = find_file(dirs, "notes.json")
     if p:
         try:
-            notes = json.load(open(p, encoding="utf-8"))
+            notes = json.loads(read_text(p))
         except Exception:
             notes = {}
     files = {}
@@ -605,7 +605,9 @@ def load_offline(d, outdir):
 # 分析与渲染
 # --------------------------------------------------------------------------- #
 def sum_field(groups, field):
-    return sum(g.get(field, 0) or 0 for g in groups)
+    if not groups or any(g.get(field) is None for g in groups):
+        return None
+    return sum(g[field] for g in groups)
 
 
 def aggregate_by_category(groups):
@@ -618,7 +620,7 @@ def aggregate_by_category(groups):
         })
         for k in ("pss", "rss", "uss", "shared_clean", "shared_dirty",
                   "private_clean", "private_dirty", "swap_pss"):
-            c[k] += g.get(k, 0) or 0
+            c[k] = c[k] + g[k] if c[k] is not None and g.get(k) is not None else None
         c["count"] += 1
     out = sorted(cats.values(), key=lambda x: x["pss"], reverse=True)
     return out
@@ -627,7 +629,7 @@ def aggregate_by_category(groups):
 def diagnose(groups_by_cat, total_pss, hd_rows):
     """给出基于分类占比的线索（不做确定性判断）。"""
     out = []
-    if total_pss <= 0:
+    if not total_pss or total_pss < 0:
         return out
     cats = {c["category"]: c["pss"] for c in groups_by_cat}
     if not cats and hd_rows:
@@ -667,20 +669,40 @@ def render_report(meta, notes, files, hd_rows, hsm_groups, proc_groups, top_n, f
     source = "hidumper --mem-smaps" if hsm_groups else (
         "/proc/<pid>/smaps" if proc_groups else "无（smaps 不可用）")
 
-    total_pss = rollup.get("Pss") or sum_field(groups, "pss") or sum(
-        r["pss"] for r in hd_rows if not r["is_sub"])
-    total_rss = rollup.get("Rss") or sum_field(groups, "rss") or sum(
-        (r["shared_clean"] + r["shared_dirty"] + r["private_clean"] + r["private_dirty"])
-        for r in hd_rows if not r["is_sub"])
-    total_uss = (rollup.get("Private_Clean", 0) + rollup.get("Private_Dirty", 0)) or sum_field(groups, "uss")
-    swap_pss = rollup.get("SwapPss", 0)
-
     hd_main = [r for r in hd_rows if not r["is_sub"]]
     hd_sub = [r for r in hd_rows if r["is_sub"]]
-    hd_sum = sum(r["pss"] for r in hd_main)
+    hd_sum = sum_field(hd_main, "pss")
+    mapped = sum_field(groups, "pss")
+    sources = {}
+
+    def metric(key, fields, group_field, hd_fields):
+        # 总量优先用 rollup，缺列时按单项回退；真实 0 不能被替换。
+        if all(isinstance(rollup.get(k), int) for k in fields):
+            sources[key] = "smaps_rollup"
+            return sum(rollup[k] for k in fields)
+        value = sum_field(groups, group_field)
+        if value is not None:
+            sources[key] = source
+            return value
+        if hd_main:
+            sources[key] = "hidumper --mem"
+            return sum(r[k] for r in hd_main for k in hd_fields)
+        sources[key] = None
+        return None
+
+    total_pss = metric("total_pss_kb", ["Pss"], "pss", ["pss"])
+    total_rss = metric("total_rss_kb", ["Rss"], "rss",
+                       ["shared_clean", "shared_dirty", "private_clean", "private_dirty"])
+    total_uss = metric("total_uss_kb", ["Private_Clean", "Private_Dirty"], "uss",
+                       ["private_clean", "private_dirty"])
+    swap_pss = metric("swap_pss_kb", ["SwapPss"], "swap_pss", ["swap_pss"])
+    capture = "COMPLETE" if hd_main and groups else "PARTIAL"
+    if total_pss is None:
+        capture = "FAILED"
+    elif meta.get("jsheap") and (not meta.get("jsheap_files") or notes.get("jsheap_hint")):
+        capture = "PARTIAL"
 
     cats = aggregate_by_category(groups)
-    cat_pss = {c["category"]: c["pss"] for c in cats}
 
     L = []
     title = meta.get("bundle") or f"PID {meta.get('pid')}"
@@ -690,6 +712,8 @@ def render_report(meta, notes, files, hd_rows, hsm_groups, proc_groups, top_n, f
     L.append(f"- 进程：PID {meta.get('pid', '?')}，包名 {meta.get('bundle') or '未提供'}，设备 {meta.get('serial', '未知')}")
     L.append(f"- 调试状态：appProvisionType = {meta.get('appProvisionType', '未知')}；线程 {meta.get('threads', status.get('Threads', '?'))}；fd {meta.get('fds', '?')}")
     L.append(f"- 明细来源：{source}；hidumper 分类合计 PSS {fmt_kb(hd_sum)}")
+    L.append(f"- 采集状态：{capture}；映射合计 PSS {fmt_kb(mapped)}；未取得的指标显示为 -。")
+    L.append("- 指标来源：" + "；".join(f"{k}={v or '-'}" for k, v in sources.items()))
     if meta.get("offline_dir"):
         L.append(f"- 离线输入：{meta.get('offline_dir')}")
     L.append("")
@@ -724,7 +748,7 @@ def render_report(meta, notes, files, hd_rows, hsm_groups, proc_groups, top_n, f
         if isinstance(v, (int, float)) and k not in ("Threads",):
             L.append(f"| {k} | {fmt_kb(v)}（{int(v):,} kB） |")
         else:
-            L.append(f"| {k} | {v} |")
+            L.append(f"| {k} | {v if v is not None else '-'} |")
     if rollup:
         extra = []
         for k in ("Pss_Anon", "Pss_File", "Pss_Shmem"):
@@ -739,13 +763,13 @@ def render_report(meta, notes, files, hd_rows, hsm_groups, proc_groups, top_n, f
     L.append("## 2. 官方分类占用（hidumper --mem）")
     L.append("")
     if hd_main:
-        L.append("| 类别 | PSS | 占进程 PSS | RSS（推算） | 私有 | 共享 | SwapPSS | Heap Alloc / Size | 说明 |")
+        L.append("| 类别 | PSS | 占分类合计 | RSS（推算） | 私有 | 共享 | SwapPSS | Heap Alloc / Size | 说明 |")
         L.append("|---|---:|---:|---:|---:|---:|---:|---:|---|")
         for r in hd_main:
             rss = r["shared_clean"] + r["shared_dirty"] + r["private_clean"] + r["private_dirty"]
             priv = r["private_clean"] + r["private_dirty"]
             shared = r["shared_clean"] + r["shared_dirty"]
-            pct = 100.0 * r["pss"] / total_pss if total_pss else 0
+            pct = 100.0 * r["pss"] / hd_sum if hd_sum else 0
             heap = "-"
             if r.get("heap_alloc") is not None and r.get("heap_size") is not None:
                 heap = f"{fmt_kb(r['heap_alloc'])} / {fmt_kb(r['heap_size'])}"
@@ -756,17 +780,17 @@ def render_report(meta, notes, files, hd_rows, hsm_groups, proc_groups, top_n, f
             L.append("")
             L.append("native heap 子项：")
             L.append("")
-            L.append("| 子项 | PSS | 占进程 PSS |")
+            L.append("| 子项 | PSS | 占分类合计 |")
             L.append("|---|---:|---:|")
             for r in hd_sub:
-                pct = 100.0 * r["pss"] / total_pss if total_pss else 0
+                pct = 100.0 * r["pss"] / hd_sum if hd_sum else 0
                 L.append(f"| {md_escape(r['short_label'])} | {fmt_kb(r['pss'])} | {pct:.1f}% |")
         if total_pss and hd_sum:
             diff = hd_sum - total_pss
             if abs(diff) > max(1024, total_pss * 0.05):
                 L.append("")
                 L.append(f"> 校验：hidumper 分类合计 {fmt_kb(hd_sum)} 与总 PSS {fmt_kb(total_pss)} 相差 {fmt_kb(diff)}，"
-                         "可能因粒度/采样时刻不同；以 smaps_rollup 为准，并结合第 3 节交叉核对。")
+                         "可能因图形内存口径或采样时刻不同；不可直接相加。")
     else:
         L.append("未能解析 hidumper --mem 输出（见 raw/hidumper_mem.txt）。")
     L.append("")
@@ -819,7 +843,9 @@ def render_report(meta, notes, files, hd_rows, hsm_groups, proc_groups, top_n, f
             rest = groups[limit:]
             rest_pss = sum(g["pss"] for g in rest)
             L.append("")
-            L.append(f"其余 {len(rest)} 项合计 PSS {fmt_kb(rest_pss)}（占 {100.0 * rest_pss / total_pss:.1f}%），详见 smaps_groups.csv。")
+            L.append(f"其余 {len(rest)} 项合计 PSS {fmt_kb(rest_pss)}（占 {100.0 * rest_pss / total_pss if total_pss else 0:.1f}%），详见 smaps_groups.csv。")
+    elif meta.get('quick'):
+        L.append("快速采集主动跳过映射和扩展明细。需要完整报告时移除 --quick 重新采集。")
     else:
         L.append("smaps 明细不可用（多数因为应用不是调试证书签名）。可读第 2 节官方分类；"
                  "如需映射级明细，请更换 debug 包或使用 DevEco Profiler 的 ArkTS Heap / Native 分析。")
@@ -854,7 +880,9 @@ def render_report(meta, notes, files, hd_rows, hsm_groups, proc_groups, top_n, f
     L.append("## 5. 自动诊断线索")
     L.append("")
     diag = diagnose(cats, total_pss, hd_rows)
-    if diag:
+    if not hd_main and not groups:
+        L.append("- 无有效分类或映射，无法诊断。请核对 PID、权限和采集日志。")
+    elif diag:
         for d in diag:
             L.append(f"- {d}")
     else:
@@ -869,9 +897,13 @@ def render_report(meta, notes, files, hd_rows, hsm_groups, proc_groups, top_n, f
     if meta.get("jsheap_files"):
         L.append("- 已导出堆快照：" + "、".join(meta["jsheap_files"]))
     if notes.get("jsheap_hint"):
-        L.append(f"- 堆快照未取到：{notes['jsheap_hint']}")
+        L.append(f"- 堆快照提示：{notes['jsheap_hint']}")
     L.append("")
     return "\n".join(L), {
+        "capture_status": capture,
+        "metric_sources": sources,
+        "hidumper_pss_kb": hd_sum,
+        "mapped_pss_kb": mapped,
         "total_pss_kb": total_pss,
         "total_rss_kb": total_rss,
         "total_uss_kb": total_uss,
@@ -897,6 +929,8 @@ def main():
     ap = argparse.ArgumentParser(description="HarmonyOS 进程内存占用采集与分析")
     ap.add_argument("--bundle", "-b", help="应用包名（自动查找 PID）")
     ap.add_argument("--pid", "-p", type=int, help="目标进程 PID")
+    ap.add_argument("--all-processes", action="store_true", help="按包名逐个采集主、子进程并汇总")
+    ap.add_argument("--quick", action="store_true", help="快速采集分类、rollup 和 status，跳过映射和扩展明细")
     ap.add_argument("--serial", "-s", help="hdc 目标序列号/连接键（默认取第一个）")
     ap.add_argument("--hdc", help="hdc 可执行文件路径（默认 PATH 中查找）")
     ap.add_argument("--out", "-o", help="输出目录（默认 memreport-<bundle|pid>-<时间>）")
@@ -908,8 +942,22 @@ def main():
     ap.add_argument("--timeout", type=int, default=60, help="单条 hdc 命令超时秒数（默认 60）")
     args = ap.parse_args()
 
+    if args.timeout <= 0 or args.top <= 0 or (args.pid is not None and args.pid <= 0):
+        ap.error("--timeout、--top 和 --pid 必须是正整数")
+    if args.bundle is not None and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.:-]*", args.bundle):
+        ap.error("--bundle 包名无效")
+    if args.jsheap_raw and not args.jsheap:
+        ap.error("--jsheap-raw 需要配合 --jsheap 使用")
     if not args.offline and not (args.bundle or args.pid):
         ap.error("需要 --bundle 或 --pid（或用 --offline 离线分析）")
+    if args.all_processes:
+        if not args.bundle or args.pid or args.offline or ':' in args.bundle:
+            ap.error("--all-processes 需要主包名 --bundle，不能同时指定 --pid 或 --offline")
+        if __package__:
+            from .multi_collect import run_multi
+        else:
+            from multi_collect import run_multi
+        return run_multi(args)
 
     if args.offline:
         if not os.path.isdir(args.offline):
@@ -928,14 +976,33 @@ def main():
         except RuntimeError as e:
             print(f"[错误] {e}", file=sys.stderr)
             return 2
-        rawdir = os.path.join(outdir, "raw")
-        files = {}
-        for name in ("hidumper_mem.txt", "hidumper_smaps.txt", "hidumper_smaps_v.txt",
-                     "proc_smaps.txt", "proc_status.txt", "proc_smaps_rollup.txt",
-                     "hidumper_mem_ashmem.txt", "hidumper_mem_dmabuf.txt",
-                     "hidumper_mem_gpumem.txt", "hidumper_mem_arktsheap.txt", "bm_dump.txt"):
-            files[name] = read_text(os.path.join(rawdir, name))
+        files = None
 
+    payload = write_capture(args, outdir, meta, notes, files)
+    summary = payload["summary"]
+    print(f"输出目录：{outdir}")
+    print(f"报告：{os.path.join(outdir, 'report.md')}")
+    print(f"数据：{os.path.join(outdir, 'mem.json')}，{os.path.join(outdir, 'smaps_groups.csv')}")
+    if summary["capture_status"] == "FAILED":
+        print("[错误] 无有效 PSS，已保存诊断信息；禁止用于对比。", file=sys.stderr)
+        return 2
+    print(f"总览：PSS {fmt_kb(summary['total_pss_kb'])}，RSS {fmt_kb(summary['total_rss_kb'])}，"
+          f"USS {fmt_kb(summary['total_uss_kb'])}（{summary['capture_status']}）")
+    return 0
+
+
+def write_capture(args, outdir, meta, notes, files=None):
+    if files is None:
+        rawdir = os.path.join(outdir, "raw")
+        files = {name: read_text(os.path.join(rawdir, name)) for name in notes if name.endswith('.txt')}
+
+    for name in files:
+        result = notes.get(name)
+        if meta.get('quick') and name not in ('hidumper_mem.txt', 'proc_status.txt',
+                                              'proc_smaps_rollup.txt', 'bm_dump.txt'):
+            files[name] = ''  # 离线重放不读取旧批次完整采集留下的明细
+        if isinstance(result, dict) and result.get("rc") not in (None, 0):
+            files[name] = ""  # 失败命令可能仍输出半截表格
     hd_rows = parse_hidumper_mem(files.get("hidumper_mem.txt", ""))
     hsm_groups = parse_hidumper_smaps(files.get("hidumper_smaps.txt", ""))
     hsm_v_groups = parse_hidumper_smaps(files.get("hidumper_smaps_v.txt", ""))
@@ -956,7 +1023,7 @@ def main():
 
     if not hd_rows:
         print("[警告] 未能解析 hidumper --mem 输出；请检查 raw/hidumper_mem.txt。", file=sys.stderr)
-    if not hsm_groups and not proc_groups:
+    if not hsm_groups and not proc_groups and not meta.get('quick'):
         print("[警告] smaps 明细不可用（非 debug 包或无权限）；报告将只包含官方分类。", file=sys.stderr)
 
     report, summary = render_report(meta, notes, files, hd_rows, hsm_groups, proc_groups,
@@ -979,12 +1046,7 @@ def main():
     with open(os.path.join(outdir, "mem.json"), "w", encoding="utf-8") as f:
         json.dump(payload, f, ensure_ascii=False, indent=2)
 
-    print(f"输出目录：{outdir}")
-    print(f"报告：{os.path.join(outdir, 'report.md')}")
-    print(f"数据：{os.path.join(outdir, 'mem.json')}，{os.path.join(outdir, 'smaps_groups.csv')}")
-    print(f"总览：PSS {fmt_kb(summary['total_pss_kb'])}，RSS {fmt_kb(summary['total_rss_kb'])}，"
-          f"USS {fmt_kb(summary['total_uss_kb'])}（来源 {summary['source']}）")
-    return 0
+    return payload
 
 
 def safe_name(s):

@@ -1,6 +1,6 @@
 {
-  "version": 1,
-  "description": "HarmonyOS 内存泄漏/常驻内存静态扫描规则。kind=pair 表示同一文件内出现 register 却没有 cleanup 时报告；kind=occurrence 表示出现即提示人工复核。规则是启发式，不构成泄漏结论。",
+  "version": 2,
+  "description": "静态风险候选，不构成泄漏结论。pair 按句柄、事件和回调等配对；occurrence 提醒人工核查。",
   "rules": [
     {
       "id": "arkts-timer",
@@ -10,7 +10,8 @@
       "extensions": ["ets", "ts", "js"],
       "register": "\\b(?:setInterval|setTimeout)\\s*\\(",
       "cleanup": "\\b(?:clearInterval|clearTimeout)\\s*\\(",
-      "advice": "在 aboutToDisappear / 页面销毁或任务结束时 clearInterval / clearTimeout；回调里不要捕获大对象、PixelMap 或 AbilityContext。"
+      "advice": "在 aboutToDisappear / 页面销毁或任务结束时 clearInterval / clearTimeout；回调里不要捕获大对象、PixelMap 或 AbilityContext。",
+      "pair_by": "timer"
     },
     {
       "id": "arkts-emitter",
@@ -20,7 +21,8 @@
       "extensions": ["ets", "ts", "js"],
       "register": "\\bemitter\\.on\\s*\\(",
       "cleanup": "\\bemitter\\.off\\s*\\(",
-      "advice": "emitter.on 必须配对 emitter.off（或 offAll）；只 off 当前回调无法移除匿名闭包，需保存回调引用。"
+      "advice": "在对应生命周期用同一事件与回调引用调用 emitter.off；匿名闭包需保存引用。按事件批量注销时人工核查影响范围，勿误删其他模块监听。",
+      "pair_by": "emitter"
     },
     {
       "id": "arkts-event-listener",
@@ -30,7 +32,8 @@
       "extensions": ["ets", "ts", "js"],
       "register": "\\.addEventListener\\s*\\(",
       "cleanup": "\\.removeEventListener\\s*\\(",
-      "advice": "注册的回调必须保存引用并在页面销毁/组件卸载时 removeEventListener。"
+      "advice": "注册的回调必须保存引用并在页面销毁/组件卸载时 removeEventListener。",
+      "pair_by": "listener"
     },
     {
       "id": "arkts-image-release",
@@ -38,9 +41,10 @@
       "severity": "medium",
       "kind": "pair",
       "extensions": ["ets", "ts", "js"],
-      "register": "\\b(?:createImageSource|createIncrementalSource|createPixelMap|createPixelMapFromParcel)\\s*\\(|\\bnew\\s+PixelMap\\s*\\(",
+      "register": "\\b(?:createImageSource|createIncrementalSource|createPixelMap(?:FromParcel)?(?:Sync)?)\\s*\\(|\\bnew\\s+PixelMap\\s*\\(",
       "cleanup": "\\.release\\s*\\(",
-      "advice": "图片解码得到的 ImageSource / PixelMap 用完调用 release()；列表场景改用缩略图/指定 desiredSize，避免常驻大像素缓存。file:// 直接加载的 Image 组件不受此规则约束。"
+      "advice": "图片解码得到的 ImageSource / PixelMap 用完调用 release()；列表场景改用缩略图/指定 desiredSize，避免常驻大像素缓存。file:// 直接加载的 Image 组件不受此规则约束。",
+      "pair_by": "resource"
     },
     {
       "id": "arkts-worker",
@@ -48,18 +52,18 @@
       "severity": "high",
       "kind": "pair",
       "extensions": ["ets", "ts", "js"],
-      "register": "\\bnew\\s+(?:worker\\.ThreadWorker|Worker)\\s*\\(",
+      "register": "\\bnew\\s+(?:worker\\.)?(?:ThreadWorker|Worker)\\s*\\(",
       "cleanup": "\\.terminate\\s*\\(",
-      "advice": "页面/任务结束后调用 worker.terminate() 回收线程与线程堆；长期任务用 TaskPool 并控制任务生命周期。"
+      "advice": "页面/任务结束后调用 worker.terminate() 回收线程与线程堆；长期任务用 TaskPool 并控制任务生命周期。",
+      "pair_by": "resource"
     },
     {
       "id": "arkts-foreach",
-      "title": "长列表使用了 ForEach（未虚拟化）",
+      "title": "ForEach 渲染规模需复核",
       "severity": "medium",
-      "kind": "pair",
+      "kind": "occurrence",
       "extensions": ["ets"],
       "register": "\\bForEach\\s*\\(",
-      "cleanup": "\\bLazyForEach\\s*\\(",
       "advice": "长列表改用 LazyForEach + @Reusable 组件复用 + 合理 cachedCount，降低节点/对象常驻内存。短列表可忽略。"
     },
     {
@@ -68,7 +72,7 @@
       "severity": "medium",
       "kind": "occurrence",
       "extensions": ["ets", "ts", "js"],
-      "register": "\\bglobalThis\\.\\w+\\s*=",
+      "register": "\\bglobalThis\\.\\w+\\s*=(?!=|>)",
       "advice": "全局缓存要设上限与淘汰策略；不要长期持有 UIAbilityContext、页面组件实例、大 PixelMap、WebviewController。优先用轻量模块状态或页面级缓存。"
     },
     {
@@ -97,7 +101,8 @@
       "extensions": ["cpp", "cc", "cxx", "c", "h", "hpp"],
       "register": "\\bnapi_create_reference\\s*\\(",
       "cleanup": "\\bnapi_delete_reference\\s*\\(",
-      "advice": "napi_create_reference / napi_wrap 的每个引用都要在对象销毁或模块卸载时 napi_delete_reference；保存引用计数并在 dispose 回调里释放。"
+      "advice": "napi_create_reference / napi_wrap 的每个引用都要在对象销毁或模块卸载时 napi_delete_reference；保存引用计数并在 dispose 回调里释放。",
+      "pair_by": "native"
     },
     {
       "id": "native-tsfn",
@@ -105,9 +110,66 @@
       "severity": "high",
       "kind": "pair",
       "extensions": ["cpp", "cc", "cxx", "c", "h", "hpp"],
-      "register": "\\bnapi_create_threadsafe_function\\s*\\(|\\bnapi_threadsafe_function\\s*\\(",
-      "cleanup": "\\bnapi_release_threadsafe_function\\s*\\(|\\bnapi_threadsafe_function_release\\s*\\(",
-      "advice": "napi_create_threadsafe_function 配 napi_release_threadsafe_function；工作线程退出前先 release，避免线程与回调常驻。"
+      "register": "\\bnapi_create_threadsafe_function\\s*\\(",
+      "cleanup": "\\bnapi_release_threadsafe_function\\s*\\(",
+      "advice": "napi_create_threadsafe_function 配 napi_release_threadsafe_function；工作线程退出前先 release，避免线程与回调常驻。",
+      "pair_by": "native",
+      "cleanup_arg": 0
+    },
+    {
+      "id": "arkts-window-listener",
+      "title": "窗口、屏幕或应用事件订阅可能未注销",
+      "severity": "medium",
+      "kind": "pair",
+      "extensions": ["ets", "ts", "js"],
+      "register": "(?P<receiver>\\b(?:this\\.)?(?i:\\w*(?:window|windowStage|display|applicationContext|uiObserver|sensor|keyboard|monitor)))\\??\\.on\\s*\\(",
+      "cleanup": "(?P<receiver>\\b(?:this\\.)?(?i:\\w*(?:window|windowStage|display|applicationContext|uiObserver|sensor|keyboard|monitor)))\\??\\.off\\s*\\(",
+      "pair_by": "listener",
+      "advice": "检查 window、display、applicationContext 等长期存活发布者。保存监听函数，在窗口销毁或组件卸载时用同一事件和引用 off；按事件批量注销需核实 API 重载。"
+    },
+    {
+      "id": "arkts-ui-observer",
+      "title": "UIObserver 监听可能未注销",
+      "severity": "medium",
+      "kind": "pair",
+      "extensions": ["ets", "ts", "js"],
+      "register": "\\.getUIObserver\\s*\\(\\s*\\)\\s*\\.on\\s*\\(",
+      "cleanup": "\\.getUIObserver\\s*\\(\\s*\\)\\s*\\.off\\s*\\(",
+      "pair_by": "listener",
+      "advice": "组件卸载时通过同一 UIContext 的 UIObserver.off 注销监听；带 options 的重载需人工检查匹配条件。"
+    },
+    {
+      "id": "arkts-media-release",
+      "title": "媒体播放器或录制器可能未释放",
+      "severity": "high",
+      "kind": "pair",
+      "extensions": ["ets", "ts", "js"],
+      "register": "\\bcreate(?:AVPlayer|AVRecorder|AudioRenderer|AudioCapturer)\\s*\\(",
+      "cleanup": "\\.release\\s*\\(",
+      "pair_by": "resource",
+      "advice": "退出播放/录制场景后按 API 状态机停止并 release，异常路径同样清理；异步创建时处理页面提前销毁。"
+    },
+    {
+      "id": "native-napi-async-work",
+      "title": "NAPI 异步任务可能未删除",
+      "severity": "high",
+      "kind": "pair",
+      "extensions": ["cpp", "cc", "cxx", "c", "h", "hpp"],
+      "register": "\\bnapi_create_async_work\\s*\\(",
+      "cleanup": "\\bnapi_delete_async_work\\s*\\(",
+      "pair_by": "native",
+      "advice": "在完成回调及排队失败路径删除 async_work，并释放上下文与引用；跨回调交接需人工核查。"
+    },
+    {
+      "id": "native-napi-handle-scope",
+      "title": "NAPI 局部句柄作用域可能未关闭",
+      "severity": "high",
+      "kind": "pair",
+      "extensions": ["cpp", "cc", "cxx", "c", "h", "hpp"],
+      "register": "\\bnapi_open_handle_scope\\s*\\(",
+      "cleanup": "\\bnapi_close_handle_scope\\s*\\(",
+      "pair_by": "native",
+      "advice": "逐个配对打开和关闭的 handle scope，异常及提前返回路径建议使用 RAII；大循环及时释放临时句柄。"
     }
   ]
 }
