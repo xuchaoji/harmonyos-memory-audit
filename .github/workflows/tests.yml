@@ -4,8 +4,10 @@ permissions:
   contents: read
 jobs:
   unittest:
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 没有 setup-python 的 CPython 3.9 x64 构建。
+    runs-on: ubuntu-24.04
     strategy:
+      fail-fast: false
       matrix:
         python: ['3.9', '3.12', '3.14']
     steps:
